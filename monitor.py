@@ -47,6 +47,7 @@ MIN_PRICE = 500.0
 MAX_PRICE = 1050.0
 EXPANDABLE_16GB_MAX_PRICE = 700.0
 EXPANDABLE_RAM_QUERIES = {"EliteBook 845", "ThinkPad P14s", "ThinkPad T14 AMD"}
+MAX_VINTED_DETAIL_FETCHES_PER_RUN = 15
 
 EXCLUDE_KEYWORDS = [
     "rotto",
@@ -279,7 +280,7 @@ def fetch_subito_listings(seen_ids: set[str]) -> list[Listing]:
 
         payload = resp.json()
         ads = payload.get("ads") or []
-        print(f"[Subito.it] '{query}': {len(ads)} annunci ricevuti")
+        print(f"[Subito.it] '{query}': {len(ads)} annunci ricevuti", flush=True)
 
         for ad in ads:
             urn = str(ad.get("urn") or "")
@@ -361,8 +362,33 @@ def _should_fetch_vinted_detail(
     return True
 
 
-def fetch_vinted_listings(seen_ids: set[str]) -> list[Listing]:
-    """Query Vinted.it via curl_cffi after homepage session cookie bootstrap."""
+def _vinted_matches_query(title: str, item_box_label: str, query: str) -> bool:
+    """Verify Vinted item title/metadata matches the queried laptop model."""
+    normalized_text = f"{title} {item_box_label}".lower().replace("s14", "s 14")
+    normalized_query = query.lower().replace("s14", "s 14")
+    tokens = [tok for tok in normalized_query.split() if tok != "amd"]
+    return all(tok in normalized_text for tok in tokens)
+
+
+def _vinted_priority_key(candidate: tuple[str, dict[str, Any]]) -> int:
+    """Sort titles mentioning 32GB (or expandable 16GB <= 700€) ahead of others."""
+    query, item = candidate
+    title = str(item.get("title") or "")
+    price = parse_price(item.get("price"))
+    if _32GB_RE.search(title):
+        return 0
+    if (
+        price is not None
+        and price <= EXPANDABLE_16GB_MAX_PRICE
+        and is_expandable_model(query, title)
+        and _16GB_RE.search(title)
+    ):
+        return 0
+    return 1
+
+
+def fetch_vinted_listings(seen_ids: set[str]) -> tuple[list[Listing], set[str]]:
+    """Query Vinted.it via curl_cffi with prioritized round-robin detail cap."""
     session = curl_requests.Session(impersonate="chrome")
 
     home_resp = session.get(VINTED_HOME_URL, timeout=20)
@@ -379,16 +405,17 @@ def fetch_vinted_listings(seen_ids: set[str]) -> list[Listing]:
     }
 
     catalog_url = VINTED_CATALOG_URL
-    results: list[Listing] = []
-    local_seen: set[str] = set()
+    candidates_by_query: list[list[tuple[str, dict[str, Any]]]] = []
+    queued_ids: set[str] = set()
 
+    # Phase 1: lightweight JSON catalog scan across all queries
     for idx, query in enumerate(QUERIES):
         if idx > 0:
             random_pause()
 
         params = {
             "page": 1,
-            "per_page": 20,
+            "per_page": 10,
             "search_text": query,
             "price_from": int(MIN_PRICE),
             "price_to": int(MAX_PRICE),
@@ -403,56 +430,110 @@ def fetch_vinted_listings(seen_ids: set[str]) -> list[Listing]:
             )
 
         if resp.status_code in (403, 429):
-            raise PlatformBlockedError("Vinted.it", resp.status_code)
+            print(
+                f"[Vinted.it] Rate-limit catalogo HTTP {resp.status_code} su '{query}': "
+                "interrompo ulteriori query di catalogo per questo giro.",
+                file=sys.stderr,
+                flush=True,
+            )
+            break
         resp.raise_for_status()
 
         items = resp.json().get("items") or []
-        print(f"[Vinted.it] '{query}': {len(items)} annunci ricevuti")
+        print(f"[Vinted.it] '{query}': {len(items)} annunci ricevuti", flush=True)
 
+        query_candidates: list[tuple[str, dict[str, Any]]] = []
         for item in items:
             item_id = item.get("id")
             if not item_id:
                 continue
             unique_id = f"vinted:{item_id}"
-            if unique_id in seen_ids or unique_id in local_seen:
+            if unique_id in seen_ids or unique_id in queued_ids:
                 continue
 
             title = str(item.get("title") or "").strip()
             price = parse_price(item.get("price"))
+            box_label = str(
+                (item.get("item_box") or {}).get("accessibility_label") or ""
+            )
+            if not _vinted_matches_query(title, box_label, query):
+                continue
             if not _should_fetch_vinted_detail(title, price, query):
                 continue
 
-            local_seen.add(unique_id)
-            random_pause(0.5, 1.0)
-            detail_url = VINTED_ITEM_URL.format(item_id=item_id)
-            detail_resp = session.get(detail_url, timeout=20)
-            if detail_resp.status_code in (403, 429):
-                raise PlatformBlockedError("Vinted.it", detail_resp.status_code)
-            if detail_resp.status_code != 200:
-                continue
+            queued_ids.add(unique_id)
+            query_candidates.append((query, item))
 
-            description, location = _extract_vinted_item_details(detail_resp.text)
-            raw_url = str(item.get("url") or f"/items/{item_id}")
-            full_url = (
-                raw_url
-                if raw_url.startswith("http")
-                else f"https://www.vinted.it{raw_url}"
+        if query_candidates:
+            candidates_by_query.append(query_candidates)
+
+    # Phase 2: interleave 1 per query (round-robin) and prioritize RAM hits in title
+    interleaved: list[tuple[str, dict[str, Any]]] = []
+    max_len = max((len(q_list) for q_list in candidates_by_query), default=0)
+    for pos in range(max_len):
+        for q_list in candidates_by_query:
+            if pos < len(q_list):
+                interleaved.append(q_list[pos])
+
+    interleaved.sort(key=_vinted_priority_key)
+    detail_queue = interleaved[:MAX_VINTED_DETAIL_FETCHES_PER_RUN]
+    if interleaved:
+        print(
+            f"[Vinted.it] Candidati nuovi: {len(interleaved)}, "
+            f"dettagli da ispezionare in questo giro: {len(detail_queue)}",
+            flush=True,
+        )
+
+    results: list[Listing] = []
+    inspected_rejected_ids: set[str] = set()
+    fetches_done = 0
+
+    for query, item in detail_queue:
+        item_id = item["id"]
+        unique_id = f"vinted:{item_id}"
+        title = str(item.get("title") or "").strip()
+        price = parse_price(item.get("price"))
+
+        random_pause(1.8, 3.0)
+        detail_url = VINTED_ITEM_URL.format(item_id=item_id)
+        detail_resp = session.get(detail_url, timeout=20)
+        if detail_resp.status_code in (403, 429):
+            print(
+                f"[Vinted.it] Rate-limit HTTP {detail_resp.status_code} dopo "
+                f"{fetches_done} dettagli: fermo ulteriori dettagli per questo giro, "
+                "mantengo i risultati già raccolti.",
+                file=sys.stderr,
+                flush=True,
             )
+            break
+        fetches_done += 1
+        if detail_resp.status_code != 200:
+            continue
 
-            listing = Listing(
-                unique_id=unique_id,
-                platform="Vinted.it",
-                query=query,
-                title=title,
-                description=description,
-                price=price,
-                location=location,
-                url=full_url,
-            )
-            if passes_filters(listing):
-                results.append(listing)
+        description, location = _extract_vinted_item_details(detail_resp.text)
+        raw_url = str(item.get("url") or f"/items/{item_id}")
+        full_url = (
+            raw_url
+            if raw_url.startswith("http")
+            else f"https://www.vinted.it{raw_url}"
+        )
 
-    return results
+        listing = Listing(
+            unique_id=unique_id,
+            platform="Vinted.it",
+            query=query,
+            title=title,
+            description=description,
+            price=price,
+            location=location,
+            url=full_url,
+        )
+        if passes_filters(listing):
+            results.append(listing)
+        else:
+            inspected_rejected_ids.add(unique_id)
+
+    return results, inspected_rejected_ids
 
 
 def format_price(price: float | None) -> str:
@@ -534,37 +615,69 @@ def run_monitor(dry_run: bool = False) -> int:
             "Errore: TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID devono essere impostati "
             "(o usa --dry-run).",
             file=sys.stderr,
+            flush=True,
         )
         return 1
 
     seen_ids = load_seen_ids()
-    print(f"Avvio monitor (dry_run={dry_run}). Annunci già visti: {len(seen_ids)}")
+    print(
+        f"Avvio monitor (dry_run={dry_run}). Annunci già visti: {len(seen_ids)}",
+        flush=True,
+    )
 
     matched_listings: list[Listing] = []
+    rejected_to_persist: set[str] = set()
 
-    for platform_name, fetcher in (
-        ("Subito.it", fetch_subito_listings),
-        ("Vinted.it", fetch_vinted_listings),
-    ):
-        try:
-            platform_matches = fetcher(seen_ids)
-            print(f"[{platform_name}] Annunci idonei trovati: {len(platform_matches)}")
-            matched_listings.extend(platform_matches)
-        except PlatformBlockedError as exc:
-            print(
-                f"[{platform_name}] Blocco/rate-limit HTTP {exc.status_code}: "
-                "piattaforma saltata per questo giro.",
-                file=sys.stderr,
-            )
-        except Exception as exc:
-            print(
-                f"[{platform_name}] Errore imprevisto ({type(exc).__name__}: {exc}). "
-                "Continuo con le altre fonti.",
-                file=sys.stderr,
-            )
+    try:
+        subito_matches = fetch_subito_listings(seen_ids)
+        print(f"[Subito.it] Annunci idonei trovati: {len(subito_matches)}", flush=True)
+        matched_listings.extend(subito_matches)
+    except PlatformBlockedError as exc:
+        print(
+            f"[Subito.it] Blocco/rate-limit HTTP {exc.status_code}: "
+            "piattaforma saltata per questo giro.",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception as exc:
+        print(
+            f"[Subito.it] Errore imprevisto ({type(exc).__name__}: {exc}). "
+            "Continuo con le altre fonti.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    try:
+        vinted_matches, vinted_rejected = fetch_vinted_listings(seen_ids)
+        print(f"[Vinted.it] Annunci idonei trovati: {len(vinted_matches)}", flush=True)
+        matched_listings.extend(vinted_matches)
+        rejected_to_persist.update(vinted_rejected)
+    except PlatformBlockedError as exc:
+        print(
+            f"[Vinted.it] Blocco/rate-limit HTTP {exc.status_code}: "
+            "piattaforma saltata per questo giro.",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception as exc:
+        print(
+            f"[Vinted.it] Errore imprevisto ({type(exc).__name__}: {exc}). "
+            "Continuo con le altre fonti.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    if not dry_run and rejected_to_persist:
+        seen_ids.update(rejected_to_persist)
+        save_seen_ids(seen_ids)
+        print(
+            f"[seen.json] Memorizzati {len(rejected_to_persist)} annunci Vinted "
+            "scartati per evitare nuove richieste.",
+            flush=True,
+        )
 
     if not matched_listings:
-        print("Nessun nuovo annuncio idoneo trovato.")
+        print("Nessun nuovo annuncio idoneo trovato.", flush=True)
         return 0
 
     for listing in matched_listings:
@@ -574,7 +687,8 @@ def run_monitor(dry_run: bool = False) -> int:
         if dry_run:
             print(
                 f"[DRY-RUN] {listing.platform} | {format_price(listing.price)} | "
-                f"{listing.title} | {listing.location}{warn_tag} -> {listing.url}"
+                f"{listing.title} | {listing.location}{warn_tag} -> {listing.url}",
+                flush=True,
             )
             continue
 
@@ -583,11 +697,15 @@ def run_monitor(dry_run: bool = False) -> int:
             send_telegram_message(token, chat_id, msg)
             seen_ids.add(listing.unique_id)
             save_seen_ids(seen_ids)
-            print(f"[TELEGRAM OK] Inviato {listing.unique_id}: {listing.title}")
+            print(
+                f"[TELEGRAM OK] Inviato {listing.unique_id}: {listing.title}",
+                flush=True,
+            )
         except Exception as exc:
             print(
                 f"[TELEGRAM ERRORE] Invio fallito per {listing.unique_id}: {exc}",
                 file=sys.stderr,
+                flush=True,
             )
 
     return 0
