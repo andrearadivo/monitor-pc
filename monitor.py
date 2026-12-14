@@ -1,0 +1,611 @@
+"""Monitor per annunci di ultrabook 14" usati su Subito.it e Vinted.it."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import random
+import re
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import requests
+from curl_cffi import requests as curl_requests
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+SEEN_FILE = BASE_DIR / "seen.json"
+
+SUBITO_API_URL = "https://hades.subito.it/v1/search/items"
+VINTED_HOME_URL = "https://www.vinted.it"
+VINTED_CATALOG_URL = "https://api.vinted.it/svc-catalogue/items"
+VINTED_CATALOG_FALLBACK_URL = "https://www.vinted.it/api/v2/catalog/items"
+VINTED_ITEM_URL = "https://www.vinted.it/items/{item_id}"
+
+QUERIES = [
+    "Zenbook 14",
+    "Vivobook S 14",
+    "Vivobook S14",
+    "IdeaPad Pro 5",
+    "Yoga Pro 7",
+    "Yoga Slim 7",
+    "Swift Go 14",
+    "OmniBook Ultra",
+    "Pavilion Plus 14",
+    "Prestige 14",
+    "EliteBook 845",
+    "ThinkPad P14s",
+    "ThinkPad T14 AMD",
+]
+
+MIN_PRICE = 500.0
+MAX_PRICE = 1050.0
+EXPANDABLE_16GB_MAX_PRICE = 700.0
+EXPANDABLE_RAM_QUERIES = {"EliteBook 845", "ThinkPad P14s", "ThinkPad T14 AMD"}
+
+EXCLUDE_KEYWORDS = [
+    "rotto",
+    "guasto",
+    "ricambi",
+    "non funzionante",
+    "schermo rotto",
+    "custodia",
+    "cover",
+    "caricabatterie",
+    "alimentatore",
+    "batteria esaurita",
+    "snapdragon",
+    "x elite",
+    "x plus",
+    "zenbook a14",
+    "i7-10",
+    "i7-11",
+    "i7-12",
+    "i5-11",
+    "i5-12",
+    "1065g7",
+    "1165g7",
+    "265u",
+    "45% ntsc",
+    "8gb",
+    "8 gb",
+    "8go",
+]
+
+_SIMPLE_EXCLUDES = [
+    kw.lower()
+    for kw in EXCLUDE_KEYWORDS
+    if kw.lower() not in {"cover", "8gb", "8 gb", "8go"}
+]
+_COVER_RE = re.compile(r"\bcover\b", re.IGNORECASE)
+_8GB_RE = re.compile(r"(?<!\d)8\s?(?:gb|go)\b", re.IGNORECASE)
+_16GB_RE = re.compile(r"(?<!\d)16\s?(?:gb|go)\b", re.IGNORECASE)
+_32GB_RE = re.compile(r"(?<!\d)32\s?(?:gb|go)\b", re.IGNORECASE)
+
+_KB_AZERTY_RE = re.compile(r"\bazerty\b", re.IGNORECASE)
+_KB_FRANCESE_RE = re.compile(r"\bfrancese\b", re.IGNORECASE)
+_KB_PORTOGHESE_RE = re.compile(r"\bportoghese\b", re.IGNORECASE)
+_KB_US_STRICT_RE = re.compile(r"\bUS\b")
+_KB_US_CONTEXT_RE = re.compile(
+    r"\b(?:tastiera|layout|keyboard|qwerty|ansi)\s+us\b|\bus\s+(?:layout|keyboard)\b",
+    re.IGNORECASE,
+)
+
+_CHROME_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+class PlatformBlockedError(RuntimeError):
+    """Raised when a platform returns 403 or 429 and remaining queries should stop."""
+
+    def __init__(self, platform: str, status_code: int) -> None:
+        self.platform = platform
+        self.status_code = status_code
+        super().__init__(f"{platform} ha risposto HTTP {status_code}")
+
+
+@dataclass
+class Listing:
+    """Rappresenta un annuncio normalizzato da una delle piattaforme."""
+
+    unique_id: str
+    platform: str
+    query: str
+    title: str
+    description: str
+    price: float | None
+    location: str
+    url: str
+
+
+def configure_stdout() -> None:
+    """Ensure UTF-8 output on Windows consoles without failing on emojis/symbols."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
+def random_pause(min_sec: float = 2.0, max_sec: float = 4.0) -> None:
+    """Sleep for a random interval between queries to reduce rate-limit risk."""
+    time.sleep(random.uniform(min_sec, max_sec))
+
+
+def parse_price(raw_value: Any) -> float | None:
+    """Parse numeric price from string, number, or Vinted dict structure."""
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, dict):
+        raw_value = raw_value.get("amount") or raw_value.get("value")
+    if isinstance(raw_value, (int, float)):
+        return float(raw_value)
+    if not isinstance(raw_value, str):
+        return None
+    cleaned = raw_value.replace("€", "").replace("EUR", "").strip()
+    if "," in cleaned and "." in cleaned:
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    elif "," in cleaned:
+        cleaned = cleaned.replace(",", ".")
+    match = re.search(r"\d+(?:\.\d+)?", cleaned)
+    return float(match.group(0)) if match else None
+
+
+def has_excluded_keywords(text: str) -> bool:
+    """Return True if text contains any excluded keyword or pattern."""
+    lowered = text.lower()
+    if any(kw in lowered for kw in _SIMPLE_EXCLUDES):
+        return True
+    if _COVER_RE.search(text) or _8GB_RE.search(text):
+        return True
+    return False
+
+
+def is_expandable_model(query: str, text: str) -> bool:
+    """Return True for business models with socketed/expandable RAM."""
+    if query in EXPANDABLE_RAM_QUERIES:
+        return True
+    lowered = text.lower()
+    if "elitebook 845" in lowered or "thinkpad p14s" in lowered:
+        return True
+    if "thinkpad t14" in lowered and ("amd" in lowered or "ryzen" in lowered):
+        return True
+    return False
+
+
+def passes_filters(listing: Listing) -> bool:
+    """Validate price range, exclusion keywords, and RAM rules."""
+    if listing.price is None or not (MIN_PRICE <= listing.price <= MAX_PRICE):
+        return False
+
+    combined = f"{listing.title}\n{listing.description}"
+    if has_excluded_keywords(combined):
+        return False
+
+    if _32GB_RE.search(combined):
+        return True
+
+    if (
+        is_expandable_model(listing.query, combined)
+        and listing.price <= EXPANDABLE_16GB_MAX_PRICE
+        and _16GB_RE.search(combined)
+    ):
+        return True
+
+    return False
+
+
+def detect_keyboard_warnings(text: str) -> list[str]:
+    """Detect non-Italian keyboard hints without false positives on ASUS/USB/usato."""
+    warnings: list[str] = []
+    if _KB_AZERTY_RE.search(text):
+        warnings.append("AZERTY")
+    if _KB_FRANCESE_RE.search(text):
+        warnings.append("francese")
+    if _KB_PORTOGHESE_RE.search(text):
+        warnings.append("portoghese")
+    if _KB_US_STRICT_RE.search(text) or _KB_US_CONTEXT_RE.search(text):
+        warnings.append("US")
+    return warnings
+
+
+def _extract_subito_price(ad: dict[str, Any]) -> float | None:
+    for feat in ad.get("features", []):
+        if feat.get("uri") == "/price":
+            values = feat.get("values") or []
+            if values:
+                return parse_price(values[0].get("key") or values[0].get("value"))
+    return None
+
+
+def _extract_subito_location(ad: dict[str, Any]) -> str:
+    geo = ad.get("geo") or {}
+    town = (geo.get("town") or {}).get("value")
+    city = geo.get("city") or {}
+    province_short = city.get("short_name")
+    province_name = city.get("value")
+    region = (geo.get("region") or {}).get("value")
+
+    if town and province_short:
+        return f"{town} ({province_short})"
+    if town and province_name:
+        return f"{town} ({province_name})"
+    if province_name:
+        return str(province_name)
+    if region:
+        return str(region)
+    return "Italia"
+
+
+def fetch_subito_listings(seen_ids: set[str]) -> list[Listing]:
+    """Query Subito.it JSON search API for all configured ultrabook queries."""
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": _CHROME_UA,
+            "Accept": "application/json",
+            "X-Subito-Channel": "web",
+        }
+    )
+
+    results: list[Listing] = []
+    local_seen: set[str] = set()
+
+    for idx, query in enumerate(QUERIES):
+        if idx > 0:
+            random_pause()
+
+        params = {
+            "q": query,
+            "c": 10,  # Informatica
+            "t": "s",  # In vendita
+            "pt": 2,  # NoteBook & Tablet
+            "ps": int(MIN_PRICE),
+            "pe": int(MAX_PRICE),
+            "sort": "datedesc",
+            "lim": 30,
+            "start": 0,
+        }
+        resp = session.get(SUBITO_API_URL, params=params, timeout=15)
+        if resp.status_code in (403, 429):
+            raise PlatformBlockedError("Subito.it", resp.status_code)
+        resp.raise_for_status()
+
+        payload = resp.json()
+        ads = payload.get("ads") or []
+        print(f"[Subito.it] '{query}': {len(ads)} annunci ricevuti")
+
+        for ad in ads:
+            urn = str(ad.get("urn") or "")
+            raw_id = urn.split(":list:")[-1] if ":list:" in urn else urn
+            if not raw_id:
+                continue
+            unique_id = f"subito:{raw_id}"
+            if unique_id in seen_ids or unique_id in local_seen:
+                continue
+
+            urls = ad.get("urls") or {}
+            ad_url = urls.get("default") or urls.get("mobile") or ""
+            listing = Listing(
+                unique_id=unique_id,
+                platform="Subito.it",
+                query=query,
+                title=str(ad.get("subject") or "").strip(),
+                description=str(ad.get("body") or "").strip(),
+                price=_extract_subito_price(ad),
+                location=_extract_subito_location(ad),
+                url=ad_url,
+            )
+            if passes_filters(listing):
+                local_seen.add(unique_id)
+                results.append(listing)
+
+    return results
+
+
+def _extract_vinted_item_details(html_text: str) -> tuple[str, str]:
+    """Extract description and seller location from Vinted item HTML."""
+    description = ""
+    desc_match = re.search(r'\\"description\\":\\"((?:\\.|[^"\\])*)\\"', html_text)
+    if desc_match:
+        raw_escaped = desc_match.group(1)
+        try:
+            unescaped_once = json.loads(f'"{raw_escaped}"')
+            description = unescaped_once.replace('\\"', '"').replace("\\n", "\n")
+        except json.JSONDecodeError:
+            description = raw_escaped.replace("\\n", "\n")
+
+    if not description:
+        og_match = re.search(
+            r'<meta[^>]+property="og:description"[^>]+content="([^"]+)"',
+            html_text,
+            re.IGNORECASE,
+        )
+        if og_match:
+            description = html.unescape(og_match.group(1))
+
+    location = "Non specificata"
+    loc_match = re.search(
+        r'\\"key\\":\\"location\\",\\"text\\":\\"([^\\"]+)\\"',
+        html_text,
+    )
+    if loc_match:
+        location = loc_match.group(1).strip()
+
+    return description.strip(), location
+
+
+def _should_fetch_vinted_detail(
+    title: str, price: float | None, query: str
+) -> bool:
+    """Skip expensive detail fetches when title/price alone already disqualifies item."""
+    if price is None or not (MIN_PRICE <= price <= MAX_PRICE):
+        return False
+    if has_excluded_keywords(title):
+        return False
+    if (
+        _16GB_RE.search(title)
+        and not _32GB_RE.search(title)
+        and not (
+            is_expandable_model(query, title)
+            and price <= EXPANDABLE_16GB_MAX_PRICE
+        )
+    ):
+        return False
+    return True
+
+
+def fetch_vinted_listings(seen_ids: set[str]) -> list[Listing]:
+    """Query Vinted.it via curl_cffi after homepage session cookie bootstrap."""
+    session = curl_requests.Session(impersonate="chrome")
+
+    home_resp = session.get(VINTED_HOME_URL, timeout=20)
+    if home_resp.status_code in (403, 429):
+        raise PlatformBlockedError("Vinted.it", home_resp.status_code)
+    home_resp.raise_for_status()
+
+    api_headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Platform": "web",
+        "Locale": "it-IT",
+        "x-next-app": "marketplace-web",
+        "Referer": "https://www.vinted.it/catalog",
+    }
+
+    catalog_url = VINTED_CATALOG_URL
+    results: list[Listing] = []
+    local_seen: set[str] = set()
+
+    for idx, query in enumerate(QUERIES):
+        if idx > 0:
+            random_pause()
+
+        params = {
+            "page": 1,
+            "per_page": 20,
+            "search_text": query,
+            "price_from": int(MIN_PRICE),
+            "price_to": int(MAX_PRICE),
+            "currency": "EUR",
+            "order": "newest_first",
+        }
+        resp = session.get(catalog_url, params=params, headers=api_headers, timeout=20)
+        if resp.status_code == 404 and catalog_url == VINTED_CATALOG_URL:
+            catalog_url = VINTED_CATALOG_FALLBACK_URL
+            resp = session.get(
+                catalog_url, params=params, headers=api_headers, timeout=20
+            )
+
+        if resp.status_code in (403, 429):
+            raise PlatformBlockedError("Vinted.it", resp.status_code)
+        resp.raise_for_status()
+
+        items = resp.json().get("items") or []
+        print(f"[Vinted.it] '{query}': {len(items)} annunci ricevuti")
+
+        for item in items:
+            item_id = item.get("id")
+            if not item_id:
+                continue
+            unique_id = f"vinted:{item_id}"
+            if unique_id in seen_ids or unique_id in local_seen:
+                continue
+
+            title = str(item.get("title") or "").strip()
+            price = parse_price(item.get("price"))
+            if not _should_fetch_vinted_detail(title, price, query):
+                continue
+
+            local_seen.add(unique_id)
+            random_pause(0.5, 1.0)
+            detail_url = VINTED_ITEM_URL.format(item_id=item_id)
+            detail_resp = session.get(detail_url, timeout=20)
+            if detail_resp.status_code in (403, 429):
+                raise PlatformBlockedError("Vinted.it", detail_resp.status_code)
+            if detail_resp.status_code != 200:
+                continue
+
+            description, location = _extract_vinted_item_details(detail_resp.text)
+            raw_url = str(item.get("url") or f"/items/{item_id}")
+            full_url = (
+                raw_url
+                if raw_url.startswith("http")
+                else f"https://www.vinted.it{raw_url}"
+            )
+
+            listing = Listing(
+                unique_id=unique_id,
+                platform="Vinted.it",
+                query=query,
+                title=title,
+                description=description,
+                price=price,
+                location=location,
+                url=full_url,
+            )
+            if passes_filters(listing):
+                results.append(listing)
+
+    return results
+
+
+def format_price(price: float | None) -> str:
+    """Format price in EUR without trailing .00 for whole numbers."""
+    if price is None:
+        return "N/D"
+    return f"{int(price)}€" if price.is_integer() else f"{price:.2f}€"
+
+
+def format_telegram_message(listing: Listing) -> str:
+    """Build an HTML-formatted Telegram alert message."""
+    combined = f"{listing.title}\n{listing.description}"
+    warnings = detect_keyboard_warnings(combined)
+
+    lines = []
+    if warnings:
+        joined = ", ".join(warnings)
+        lines.append(f"⚠️ <b>ATTENZIONE TASTIERA ({html.escape(joined)})</b> ⚠️")
+        lines.append("")
+
+    lines.extend(
+        [
+            f"💻 <b>Nuovo Ultrabook su {html.escape(listing.platform)}</b>",
+            f"<b>Titolo:</b> {html.escape(listing.title)}",
+            f"<b>Prezzo:</b> {html.escape(format_price(listing.price))}",
+            f"<b>Località:</b> {html.escape(listing.location)}",
+            f"<b>Ricerca:</b> {html.escape(listing.query)}",
+            f"🔗 <a href=\"{html.escape(listing.url, quote=True)}\">Apri annuncio</a>",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def send_telegram_message(token: str, chat_id: str, message_html: str) -> None:
+    """Send an HTML message via Telegram Bot API."""
+    api_url = f"https://api.telegram.org/bot{token}/sendMessage"
+    resp = requests.post(
+        api_url,
+        json={
+            "chat_id": chat_id,
+            "text": message_html,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": False,
+        },
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
+def load_seen_ids(path: Path = SEEN_FILE) -> set[str]:
+    """Load previously notified listing IDs from seen.json."""
+    if not path.exists():
+        return set()
+    content = path.read_text(encoding="utf-8").strip()
+    if not content:
+        return set()
+    data = json.loads(content)
+    return {str(item) for item in data} if isinstance(data, list) else set()
+
+
+def save_seen_ids(seen_ids: set[str], path: Path = SEEN_FILE) -> None:
+    """Persist notified listing IDs to seen.json."""
+    path.write_text(
+        json.dumps(sorted(seen_ids), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def run_monitor(dry_run: bool = False) -> int:
+    """Run one monitoring pass across Subito.it and Vinted.it."""
+    configure_stdout()
+    load_dotenv(BASE_DIR / ".env")
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+    if not dry_run and (not token or not chat_id):
+        print(
+            "Errore: TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID devono essere impostati "
+            "(o usa --dry-run).",
+            file=sys.stderr,
+        )
+        return 1
+
+    seen_ids = load_seen_ids()
+    print(f"Avvio monitor (dry_run={dry_run}). Annunci già visti: {len(seen_ids)}")
+
+    matched_listings: list[Listing] = []
+
+    for platform_name, fetcher in (
+        ("Subito.it", fetch_subito_listings),
+        ("Vinted.it", fetch_vinted_listings),
+    ):
+        try:
+            platform_matches = fetcher(seen_ids)
+            print(f"[{platform_name}] Annunci idonei trovati: {len(platform_matches)}")
+            matched_listings.extend(platform_matches)
+        except PlatformBlockedError as exc:
+            print(
+                f"[{platform_name}] Blocco/rate-limit HTTP {exc.status_code}: "
+                "piattaforma saltata per questo giro.",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            print(
+                f"[{platform_name}] Errore imprevisto ({type(exc).__name__}: {exc}). "
+                "Continuo con le altre fonti.",
+                file=sys.stderr,
+            )
+
+    if not matched_listings:
+        print("Nessun nuovo annuncio idoneo trovato.")
+        return 0
+
+    for listing in matched_listings:
+        warnings = detect_keyboard_warnings(f"{listing.title}\n{listing.description}")
+        warn_tag = f" [⚠️ TASTIERA: {', '.join(warnings)}]" if warnings else ""
+
+        if dry_run:
+            print(
+                f"[DRY-RUN] {listing.platform} | {format_price(listing.price)} | "
+                f"{listing.title} | {listing.location}{warn_tag} -> {listing.url}"
+            )
+            continue
+
+        msg = format_telegram_message(listing)
+        try:
+            send_telegram_message(token, chat_id, msg)
+            seen_ids.add(listing.unique_id)
+            save_seen_ids(seen_ids)
+            print(f"[TELEGRAM OK] Inviato {listing.unique_id}: {listing.title}")
+        except Exception as exc:
+            print(
+                f"[TELEGRAM ERRORE] Invio fallito per {listing.unique_id}: {exc}",
+                file=sys.stderr,
+            )
+
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments."""
+    parser = argparse.ArgumentParser(
+        description='Monitor ultrabook 14" usati su Subito.it e Vinted.it'
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Esegue le ricerche e stampa i risultati senza inviare messaggi Telegram",
+    )
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    raise SystemExit(run_monitor(dry_run=args.dry_run))
