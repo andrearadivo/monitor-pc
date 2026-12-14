@@ -5,3 +5,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .DS_Store
+watchdog_dispatch.py
+.watchdog_state.json
+.watchdog.log
