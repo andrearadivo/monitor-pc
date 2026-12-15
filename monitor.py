@@ -1,4 +1,4 @@
-"""Monitor per annunci di ultrabook 14" usati su Subito.it e Vinted.it."""
+"""Monitor for used 14" ultrabook listings on Subito.it and Vinted.it."""
 
 from __future__ import annotations
 
@@ -49,6 +49,7 @@ EXPANDABLE_16GB_MAX_PRICE = 700.0
 EXPANDABLE_RAM_QUERIES = {"EliteBook 845", "ThinkPad P14s", "ThinkPad T14 AMD"}
 MAX_VINTED_DETAIL_FETCHES_PER_RUN = 15
 
+# Marketplace listings on Subito.it / Vinted.it are primarily in Italian/French.
 EXCLUDE_KEYWORDS = [
     "rotto",
     "guasto",
@@ -111,12 +112,12 @@ class PlatformBlockedError(RuntimeError):
     def __init__(self, platform: str, status_code: int) -> None:
         self.platform = platform
         self.status_code = status_code
-        super().__init__(f"{platform} ha risposto HTTP {status_code}")
+        super().__init__(f"{platform} returned HTTP {status_code}")
 
 
 @dataclass
 class Listing:
-    """Rappresenta un annuncio normalizzato da una delle piattaforme."""
+    """Normalized listing representation across supported platforms."""
 
     unique_id: str
     platform: str
@@ -210,9 +211,9 @@ def detect_keyboard_warnings(text: str) -> list[str]:
     if _KB_AZERTY_RE.search(text):
         warnings.append("AZERTY")
     if _KB_FRANCESE_RE.search(text):
-        warnings.append("francese")
+        warnings.append("French")
     if _KB_PORTOGHESE_RE.search(text):
-        warnings.append("portoghese")
+        warnings.append("Portuguese")
     if _KB_US_STRICT_RE.search(text) or _KB_US_CONTEXT_RE.search(text):
         warnings.append("US")
     return warnings
@@ -243,7 +244,7 @@ def _extract_subito_location(ad: dict[str, Any]) -> str:
         return str(province_name)
     if region:
         return str(region)
-    return "Italia"
+    return "Italy"
 
 
 def fetch_subito_listings(seen_ids: set[str]) -> list[Listing]:
@@ -266,9 +267,9 @@ def fetch_subito_listings(seen_ids: set[str]) -> list[Listing]:
 
         params = {
             "q": query,
-            "c": 10,  # Informatica
-            "t": "s",  # In vendita
-            "pt": 2,  # NoteBook & Tablet
+            "c": 10,  # Computers / IT
+            "t": "s",  # For sale
+            "pt": 2,  # Notebooks & Tablets
             "ps": int(MIN_PRICE),
             "pe": int(MAX_PRICE),
             "sort": "datedesc",
@@ -282,7 +283,7 @@ def fetch_subito_listings(seen_ids: set[str]) -> list[Listing]:
 
         payload = resp.json()
         ads = payload.get("ads") or []
-        print(f"[Subito.it] '{query}': {len(ads)} annunci ricevuti", flush=True)
+        print(f"[Subito.it] '{query}': {len(ads)} listings fetched", flush=True)
 
         for ad in ads:
             urn = str(ad.get("urn") or "")
@@ -333,7 +334,7 @@ def _extract_vinted_item_details(html_text: str) -> tuple[str, str]:
         if og_match:
             description = html.unescape(og_match.group(1))
 
-    location = "Non specificata"
+    location = "Not specified"
     loc_match = re.search(
         r'\\"key\\":\\"location\\",\\"text\\":\\"([^\\"]+)\\"',
         html_text,
@@ -433,8 +434,8 @@ def fetch_vinted_listings(seen_ids: set[str]) -> tuple[list[Listing], set[str]]:
 
         if resp.status_code in (403, 429):
             print(
-                f"[Vinted.it] Rate-limit catalogo HTTP {resp.status_code} su '{query}': "
-                "interrompo ulteriori query di catalogo per questo giro.",
+                f"[Vinted.it] Catalog rate-limit HTTP {resp.status_code} on '{query}': "
+                "stopping further catalog queries for this run.",
                 file=sys.stderr,
                 flush=True,
             )
@@ -442,7 +443,7 @@ def fetch_vinted_listings(seen_ids: set[str]) -> tuple[list[Listing], set[str]]:
         resp.raise_for_status()
 
         items = resp.json().get("items") or []
-        print(f"[Vinted.it] '{query}': {len(items)} annunci ricevuti", flush=True)
+        print(f"[Vinted.it] '{query}': {len(items)} listings fetched", flush=True)
 
         query_candidates: list[tuple[str, dict[str, Any]]] = []
         for item in items:
@@ -481,8 +482,8 @@ def fetch_vinted_listings(seen_ids: set[str]) -> tuple[list[Listing], set[str]]:
     detail_queue = interleaved[:MAX_VINTED_DETAIL_FETCHES_PER_RUN]
     if interleaved:
         print(
-            f"[Vinted.it] Candidati nuovi: {len(interleaved)}, "
-            f"dettagli da ispezionare in questo giro: {len(detail_queue)}",
+            f"[Vinted.it] New candidates: {len(interleaved)}, "
+            f"details to inspect this run: {len(detail_queue)}",
             flush=True,
         )
 
@@ -501,9 +502,9 @@ def fetch_vinted_listings(seen_ids: set[str]) -> tuple[list[Listing], set[str]]:
         detail_resp = session.get(detail_url, timeout=20)
         if detail_resp.status_code in (403, 429):
             print(
-                f"[Vinted.it] Rate-limit HTTP {detail_resp.status_code} dopo "
-                f"{fetches_done} dettagli: fermo ulteriori dettagli per questo giro, "
-                "mantengo i risultati già raccolti.",
+                f"[Vinted.it] Rate-limit HTTP {detail_resp.status_code} after "
+                f"{fetches_done} details: stopping further detail fetches, "
+                "keeping results collected so far.",
                 file=sys.stderr,
                 flush=True,
             )
@@ -541,7 +542,7 @@ def fetch_vinted_listings(seen_ids: set[str]) -> tuple[list[Listing], set[str]]:
 def format_price(price: float | None) -> str:
     """Format price in EUR without trailing .00 for whole numbers."""
     if price is None:
-        return "N/D"
+        return "N/A"
     return f"{int(price)}€" if price.is_integer() else f"{price:.2f}€"
 
 
@@ -553,17 +554,17 @@ def format_telegram_message(listing: Listing) -> str:
     lines = []
     if warnings:
         joined = ", ".join(warnings)
-        lines.append(f"⚠️ <b>ATTENZIONE TASTIERA ({html.escape(joined)})</b> ⚠️")
+        lines.append(f"⚠️ <b>KEYBOARD WARNING ({html.escape(joined)})</b> ⚠️")
         lines.append("")
 
     lines.extend(
         [
-            f"💻 <b>Nuovo Ultrabook su {html.escape(listing.platform)}</b>",
-            f"<b>Titolo:</b> {html.escape(listing.title)}",
-            f"<b>Prezzo:</b> {html.escape(format_price(listing.price))}",
-            f"<b>Località:</b> {html.escape(listing.location)}",
-            f"<b>Ricerca:</b> {html.escape(listing.query)}",
-            f"🔗 <a href=\"{html.escape(listing.url, quote=True)}\">Apri annuncio</a>",
+            f"💻 <b>New Ultrabook on {html.escape(listing.platform)}</b>",
+            f"<b>Title:</b> {html.escape(listing.title)}",
+            f"<b>Price:</b> {html.escape(format_price(listing.price))}",
+            f"<b>Location:</b> {html.escape(listing.location)}",
+            f"<b>Query:</b> {html.escape(listing.query)}",
+            f"🔗 <a href=\"{html.escape(listing.url, quote=True)}\">Open listing</a>",
         ]
     )
     return "\n".join(lines)
@@ -614,8 +615,8 @@ def run_monitor(dry_run: bool = False) -> int:
 
     if not dry_run and (not token or not chat_id):
         print(
-            "Errore: TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID devono essere impostati "
-            "(o usa --dry-run).",
+            "Error: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set "
+            "(or pass --dry-run).",
             file=sys.stderr,
             flush=True,
         )
@@ -623,7 +624,7 @@ def run_monitor(dry_run: bool = False) -> int:
 
     seen_ids = load_seen_ids()
     print(
-        f"Avvio monitor (dry_run={dry_run}). Annunci già visti: {len(seen_ids)}",
+        f"Starting monitor (dry_run={dry_run}). Previously seen listings: {len(seen_ids)}",
         flush=True,
     )
 
@@ -632,39 +633,39 @@ def run_monitor(dry_run: bool = False) -> int:
 
     try:
         subito_matches = fetch_subito_listings(seen_ids)
-        print(f"[Subito.it] Annunci idonei trovati: {len(subito_matches)}", flush=True)
+        print(f"[Subito.it] Matching listings found: {len(subito_matches)}", flush=True)
         matched_listings.extend(subito_matches)
     except PlatformBlockedError as exc:
         print(
-            f"[Subito.it] Blocco/rate-limit HTTP {exc.status_code}: "
-            "piattaforma saltata per questo giro.",
+            f"[Subito.it] Blocked/rate-limited HTTP {exc.status_code}: "
+            "skipping platform for this run.",
             file=sys.stderr,
             flush=True,
         )
     except Exception as exc:
         print(
-            f"[Subito.it] Errore imprevisto ({type(exc).__name__}: {exc}). "
-            "Continuo con le altre fonti.",
+            f"[Subito.it] Unexpected error ({type(exc).__name__}: {exc}). "
+            "Continuing with other sources.",
             file=sys.stderr,
             flush=True,
         )
 
     try:
         vinted_matches, vinted_rejected = fetch_vinted_listings(seen_ids)
-        print(f"[Vinted.it] Annunci idonei trovati: {len(vinted_matches)}", flush=True)
+        print(f"[Vinted.it] Matching listings found: {len(vinted_matches)}", flush=True)
         matched_listings.extend(vinted_matches)
         rejected_to_persist.update(vinted_rejected)
     except PlatformBlockedError as exc:
         print(
-            f"[Vinted.it] Blocco/rate-limit HTTP {exc.status_code}: "
-            "piattaforma saltata per questo giro.",
+            f"[Vinted.it] Blocked/rate-limited HTTP {exc.status_code}: "
+            "skipping platform for this run.",
             file=sys.stderr,
             flush=True,
         )
     except Exception as exc:
         print(
-            f"[Vinted.it] Errore imprevisto ({type(exc).__name__}: {exc}). "
-            "Continuo con le altre fonti.",
+            f"[Vinted.it] Unexpected error ({type(exc).__name__}: {exc}). "
+            "Continuing with other sources.",
             file=sys.stderr,
             flush=True,
         )
@@ -673,18 +674,18 @@ def run_monitor(dry_run: bool = False) -> int:
         seen_ids.update(rejected_to_persist)
         save_seen_ids(seen_ids)
         print(
-            f"[seen.json] Memorizzati {len(rejected_to_persist)} annunci Vinted "
-            "scartati per evitare nuove richieste.",
+            f"[seen.json] Recorded {len(rejected_to_persist)} rejected Vinted "
+            "listings to skip on future runs.",
             flush=True,
         )
 
     if not matched_listings:
-        print("Nessun nuovo annuncio idoneo trovato.", flush=True)
+        print("No new matching listings found.", flush=True)
         return 0
 
     for listing in matched_listings:
         warnings = detect_keyboard_warnings(f"{listing.title}\n{listing.description}")
-        warn_tag = f" [⚠️ TASTIERA: {', '.join(warnings)}]" if warnings else ""
+        warn_tag = f" [⚠️ KEYBOARD: {', '.join(warnings)}]" if warnings else ""
 
         if dry_run:
             print(
@@ -700,12 +701,12 @@ def run_monitor(dry_run: bool = False) -> int:
             seen_ids.add(listing.unique_id)
             save_seen_ids(seen_ids)
             print(
-                f"[TELEGRAM OK] Inviato {listing.unique_id}: {listing.title}",
+                f"[TELEGRAM OK] Sent {listing.unique_id}: {listing.title}",
                 flush=True,
             )
         except Exception as exc:
             print(
-                f"[TELEGRAM ERRORE] Invio fallito per {listing.unique_id}: {exc}",
+                f"[TELEGRAM ERROR] Failed to send {listing.unique_id}: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -716,12 +717,12 @@ def run_monitor(dry_run: bool = False) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
-        description='Monitor ultrabook 14" usati su Subito.it e Vinted.it'
+        description='Monitor used 14" ultrabook listings on Subito.it and Vinted.it'
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Esegue le ricerche e stampa i risultati senza inviare messaggi Telegram",
+        help="Run searches and print matches without sending Telegram alerts",
     )
     return parser.parse_args(argv)
 
