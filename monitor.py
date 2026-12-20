@@ -1,4 +1,4 @@
-"""Monitor for used 14" ultrabook listings on Subito.it and Vinted.it."""
+"""Monitor for used & refurbished 14" ultrabook listings on Subito.it, Vinted.it, and BackMarket.it."""
 
 from __future__ import annotations
 
@@ -26,9 +26,11 @@ VINTED_HOME_URL = "https://www.vinted.it"
 VINTED_CATALOG_URL = "https://api.vinted.it/svc-catalogue/items"
 VINTED_CATALOG_FALLBACK_URL = "https://www.vinted.it/api/v2/catalog/items"
 VINTED_ITEM_URL = "https://www.vinted.it/items/{item_id}"
+BACKMARKET_SEARCH_URL = "https://www.backmarket.it/it-it/search"
 
 QUERIES = [
     "Zenbook 14",
+    "Zenbook S 14",
     "Vivobook S 14",
     "Vivobook S14",
     "IdeaPad Pro 5",
@@ -38,15 +40,29 @@ QUERIES = [
     "OmniBook Ultra",
     "Pavilion Plus 14",
     "Prestige 14",
+    "MateBook 14",
+    "XPS 14",
+    "Latitude 7440",
+    "Latitude 7450",
     "EliteBook 845",
+    "EliteBook 840",
+    "ZBook Firefly 14",
     "ThinkPad P14s",
     "ThinkPad T14 AMD",
+    "ThinkPad T14s",
+    "ThinkPad X1 Carbon",
 ]
 
 MIN_PRICE = 500.0
 MAX_PRICE = 1050.0
 EXPANDABLE_16GB_MAX_PRICE = 700.0
-EXPANDABLE_RAM_QUERIES = {"EliteBook 845", "ThinkPad P14s", "ThinkPad T14 AMD"}
+EXPANDABLE_RAM_QUERIES = {
+    "EliteBook 845",
+    "EliteBook 840",
+    "ZBook Firefly 14",
+    "ThinkPad P14s",
+    "ThinkPad T14 AMD",
+}
 MAX_VINTED_DETAIL_FETCHES_PER_RUN = 15
 
 # Marketplace listings on Subito.it / Vinted.it are primarily in Italian/French.
@@ -72,8 +88,26 @@ EXCLUDE_KEYWORDS = [
     "i5-12",
     "1065g7",
     "1165g7",
+    "125u",
+    "155u",
+    "225u",
     "255u",
     "265u",
+    "celeron",
+    "pentium",
+    "core i3",
+    "i3-",
+    "8th gen",
+    "9th gen",
+    "10th gen",
+    "11th gen",
+    "12th gen",
+    "ux425",
+    "ux431",
+    "ux433",
+    "ux434",
+    "um425",
+    "um433",
     "omnibook 5",
     "45% ntsc",
     "8gb",
@@ -88,15 +122,43 @@ _SIMPLE_EXCLUDES = [
 ]
 _COVER_RE = re.compile(r"\bcover\b", re.IGNORECASE)
 _8GB_RE = re.compile(r"(?<!\d)8\s?(?:gb|go)\b", re.IGNORECASE)
-_16GB_RE = re.compile(r"(?<!\d)16\s?(?:gb|go)\b", re.IGNORECASE)
-_32GB_RE = re.compile(r"(?<!\d)32\s?(?:gb|go)\b", re.IGNORECASE)
+_16GB_RE = re.compile(
+    r"(?<!\d)16\s?(?:gb|go)\b|\bram\s*:?\s*16\b|\b16\s+ram\b", re.IGNORECASE
+)
+_32GB_RE = re.compile(
+    r"(?<!\d)32\s?(?:gb|go)\b|\bram\s*:?\s*32\b|\b32\s+ram\b", re.IGNORECASE
+)
+
+# Reject legacy CPUs (Intel <= 12th gen, AMD Ryzen 2000-5000) and older chassis
+_OLD_INTEL_RE = re.compile(
+    r"\bi[3579][-\s]?(?:[4-9]\d{3}|1[012]\d{2,3})[a-z0-9]*\b", re.IGNORECASE
+)
+_OLD_RYZEN_RE = re.compile(
+    r"\b(?:ryzen\s*[3579]\s*(?:pro\s*)?)?[2345]\d{3}[uhx]{1,2}\b", re.IGNORECASE
+)
+_OLD_THINKPAD_RE = re.compile(
+    r"\b(?:t14s?|p14s)\s+(?:gen\s*[12]|g[12])\b"
+    r"|\bx1\s*carbon\s+(?:gen\s*(?:[1-9]|10)|g(?:[1-9]|10))\b",
+    re.IGNORECASE,
+)
+_OLD_HP_GEN_RE = re.compile(
+    r"\b(?:elitebook\s*84[05]|zbook\s*firefly\s*14)\s+g[5678]\b", re.IGNORECASE
+)
 
 _KB_AZERTY_RE = re.compile(r"\bazerty\b", re.IGNORECASE)
 _KB_FRANCESE_RE = re.compile(r"\bfrancese\b", re.IGNORECASE)
 _KB_PORTOGHESE_RE = re.compile(r"\bportoghese\b", re.IGNORECASE)
+_KB_QWERTZ_RE = re.compile(r"\bqwertz\b", re.IGNORECASE)
+_KB_TEDESCO_RE = re.compile(r"\btedesco\b", re.IGNORECASE)
+_KB_SPAGNOLO_RE = re.compile(r"\bspagnolo\b", re.IGNORECASE)
 _KB_US_STRICT_RE = re.compile(r"\bUS\b")
 _KB_US_CONTEXT_RE = re.compile(
     r"\b(?:tastiera|layout|keyboard|qwerty|ansi)\s+us\b|\bus\s+(?:layout|keyboard)\b",
+    re.IGNORECASE,
+)
+_KB_UK_STRICT_RE = re.compile(r"\bUK\b")
+_KB_UK_CONTEXT_RE = re.compile(
+    r"\b(?:tastiera|layout|keyboard|qwerty)\s+(?:uk|inglese)\b|\buk\s+(?:layout|keyboard)\b",
     re.IGNORECASE,
 )
 
@@ -137,7 +199,7 @@ def configure_stdout() -> None:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
-def random_pause(min_sec: float = 2.0, max_sec: float = 4.0) -> None:
+def random_pause(min_sec: float = 1.5, max_sec: float = 2.8) -> None:
     """Sleep for a random interval between queries to reduce rate-limit risk."""
     time.sleep(random.uniform(min_sec, max_sec))
 
@@ -162,11 +224,18 @@ def parse_price(raw_value: Any) -> float | None:
 
 
 def has_excluded_keywords(text: str) -> bool:
-    """Return True if text contains any excluded keyword or pattern."""
+    """Return True if text contains any excluded keyword or legacy hardware pattern."""
     lowered = text.lower()
     if any(kw in lowered for kw in _SIMPLE_EXCLUDES):
         return True
-    if _COVER_RE.search(text) or _8GB_RE.search(text):
+    if (
+        _COVER_RE.search(text)
+        or _8GB_RE.search(text)
+        or _OLD_INTEL_RE.search(text)
+        or _OLD_RYZEN_RE.search(text)
+        or _OLD_THINKPAD_RE.search(text)
+        or _OLD_HP_GEN_RE.search(text)
+    ):
         return True
     return False
 
@@ -176,11 +245,25 @@ def is_expandable_model(query: str, text: str) -> bool:
     if query in EXPANDABLE_RAM_QUERIES:
         return True
     lowered = text.lower()
-    if "elitebook 845" in lowered or "thinkpad p14s" in lowered:
+    if (
+        "elitebook 845" in lowered
+        or "elitebook 840" in lowered
+        or "zbook firefly 14" in lowered
+        or "thinkpad p14s" in lowered
+    ):
         return True
     if "thinkpad t14" in lowered and ("amd" in lowered or "ryzen" in lowered):
         return True
     return False
+
+
+def build_listing_fingerprint(listing: Listing) -> str:
+    """Build a platform+title+price fingerprint to catch reposts under new IDs."""
+    platform_slug = re.sub(r"[^a-z0-9]+", "", listing.platform.lower())
+    norm_title = re.sub(r"[^a-z0-9]+", " ", listing.title.lower()).strip()
+    norm_title = re.sub(r"\s+", "-", norm_title)[:60]
+    price_key = str(int(round(listing.price))) if listing.price is not None else "na"
+    return f"fp:{platform_slug}:{norm_title}:{price_key}"
 
 
 def passes_filters(listing: Listing) -> bool:
@@ -214,8 +297,16 @@ def detect_keyboard_warnings(text: str) -> list[str]:
         warnings.append("French")
     if _KB_PORTOGHESE_RE.search(text):
         warnings.append("Portuguese")
+    if _KB_QWERTZ_RE.search(text):
+        warnings.append("QWERTZ")
+    if _KB_TEDESCO_RE.search(text):
+        warnings.append("German")
+    if _KB_SPAGNOLO_RE.search(text):
+        warnings.append("Spanish")
     if _KB_US_STRICT_RE.search(text) or _KB_US_CONTEXT_RE.search(text):
         warnings.append("US")
+    if _KB_UK_STRICT_RE.search(text) or _KB_UK_CONTEXT_RE.search(text):
+        warnings.append("UK")
     return warnings
 
 
@@ -269,7 +360,6 @@ def fetch_subito_listings(seen_ids: set[str]) -> list[Listing]:
             "q": query,
             "c": 10,  # Computers / IT
             "t": "s",  # For sale
-            "pt": 2,  # Notebooks & Tablets
             "ps": int(MIN_PRICE),
             "pe": int(MAX_PRICE),
             "sort": "datedesc",
@@ -418,7 +508,7 @@ def fetch_vinted_listings(seen_ids: set[str]) -> tuple[list[Listing], set[str]]:
 
         params = {
             "page": 1,
-            "per_page": 10,
+            "per_page": 15,
             "search_text": query,
             "price_from": int(MIN_PRICE),
             "price_to": int(MAX_PRICE),
@@ -537,6 +627,89 @@ def fetch_vinted_listings(seen_ids: set[str]) -> tuple[list[Listing], set[str]]:
             inspected_rejected_ids.add(unique_id)
 
     return results, inspected_rejected_ids
+
+
+def fetch_backmarket_listings(seen_ids: set[str]) -> list[Listing]:
+    """Query BackMarket.it refurbished catalog via curl_cffi SSR search pages."""
+    session = curl_requests.Session(impersonate="chrome")
+    headers = {
+        "Accept-Language": "it-IT,it;q=0.9,en;q=0.8",
+        "Referer": "https://www.backmarket.it/it-it",
+    }
+    home_resp = session.get("https://www.backmarket.it/it-it", headers=headers, timeout=20)
+    if home_resp.status_code in (403, 429):
+        raise PlatformBlockedError("BackMarket.it", home_resp.status_code)
+    home_resp.raise_for_status()
+    random_pause(1.5, 2.5)
+
+    results: list[Listing] = []
+    local_seen: set[str] = set()
+
+    for idx, query in enumerate(QUERIES):
+        if idx > 0:
+            random_pause(2.0, 3.5)
+
+        resp = session.get(
+            BACKMARKET_SEARCH_URL,
+            params={"q": query},
+            headers=headers,
+            timeout=20,
+        )
+        if resp.status_code in (403, 429):
+            print(
+                f"[BackMarket.it] Rate-limit/block HTTP {resp.status_code} on '{query}': "
+                "stopping further BackMarket queries, keeping results collected so far.",
+                file=sys.stderr,
+                flush=True,
+            )
+            break
+        resp.raise_for_status()
+
+        cards = resp.text.split('data-spec="product-info"')[1:]
+        print(f"[BackMarket.it] '{query}': {len(cards)} listings fetched", flush=True)
+
+        for card in cards:
+            link_match = re.search(r'href="(/it-it/p/[^"]+)"', card)
+            title_match = re.search(r'data-test="product-title"[^>]*>([^<]+)<', card)
+            price_match = re.search(
+                r'data-qa="productCardPrice".*?<span class="heading-2"[^>]*>(.*?)</span>\s*</p>',
+                card,
+                re.DOTALL,
+            )
+            if not (link_match and title_match and price_match):
+                continue
+
+            clean_path = link_match.group(1).split("?", 1)[0]
+            parts = [p for p in clean_path.split("/") if p]
+            if len(parts) < 4:
+                continue
+            item_uuid = parts[-1]
+            slug_text = parts[-2].replace("-", " ")
+            unique_id = f"backmarket:{item_uuid}"
+            if unique_id in seen_ids or unique_id in local_seen:
+                continue
+
+            title = html.unescape(title_match.group(1)).strip()
+            price_text = re.sub(r"<[^>]+>", "", price_match.group(1)).strip()
+            price = parse_price(price_text)
+            if not _vinted_matches_query(title, slug_text, query):
+                continue
+
+            listing = Listing(
+                unique_id=unique_id,
+                platform="BackMarket.it",
+                query=query,
+                title=title,
+                description=slug_text,
+                price=price,
+                location="Refurbished (BackMarket.it)",
+                url=f"https://www.backmarket.it{clean_path}",
+            )
+            if passes_filters(listing):
+                local_seen.add(unique_id)
+                results.append(listing)
+
+    return results
 
 
 def format_price(price: float | None) -> str:
@@ -670,6 +843,28 @@ def run_monitor(dry_run: bool = False) -> int:
             flush=True,
         )
 
+    try:
+        backmarket_matches = fetch_backmarket_listings(seen_ids)
+        print(
+            f"[BackMarket.it] Matching listings found: {len(backmarket_matches)}",
+            flush=True,
+        )
+        matched_listings.extend(backmarket_matches)
+    except PlatformBlockedError as exc:
+        print(
+            f"[BackMarket.it] Blocked/rate-limited HTTP {exc.status_code}: "
+            "skipping platform for this run.",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception as exc:
+        print(
+            f"[BackMarket.it] Unexpected error ({type(exc).__name__}: {exc}). "
+            "Continuing with other sources.",
+            file=sys.stderr,
+            flush=True,
+        )
+
     if not dry_run and rejected_to_persist:
         seen_ids.update(rejected_to_persist)
         save_seen_ids(seen_ids)
@@ -684,6 +879,10 @@ def run_monitor(dry_run: bool = False) -> int:
         return 0
 
     for listing in matched_listings:
+        fingerprint = build_listing_fingerprint(listing)
+        if listing.unique_id in seen_ids or fingerprint in seen_ids:
+            continue
+
         warnings = detect_keyboard_warnings(f"{listing.title}\n{listing.description}")
         warn_tag = f" [⚠️ KEYBOARD: {', '.join(warnings)}]" if warnings else ""
 
@@ -699,6 +898,7 @@ def run_monitor(dry_run: bool = False) -> int:
         try:
             send_telegram_message(token, chat_id, msg)
             seen_ids.add(listing.unique_id)
+            seen_ids.add(fingerprint)
             save_seen_ids(seen_ids)
             print(
                 f"[TELEGRAM OK] Sent {listing.unique_id}: {listing.title}",
@@ -717,7 +917,7 @@ def run_monitor(dry_run: bool = False) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
-        description='Monitor used 14" ultrabook listings on Subito.it and Vinted.it'
+        description='Monitor used & refurbished 14" ultrabook listings on Subito.it, Vinted.it, and BackMarket.it'
     )
     parser.add_argument(
         "--dry-run",

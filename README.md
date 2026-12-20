@@ -1,28 +1,29 @@
 # Ultrabook Monitor
 
-Serverless Python monitor that tracks used 14" ultrabooks and business laptops on **Subito.it** and **Vinted.it**, filters listings against hardware and price rules, and sends real-time alerts to **Telegram**.
+Serverless Python monitor that tracks used and refurbished 14" ultrabooks and business laptops on **Subito.it**, **Vinted.it**, and **BackMarket.it**, filters listings against modern hardware and price rules, and sends real-time alerts to **Telegram**.
 
 ## Motivation
 
-Hunting for a used laptop with specific specs (14", 32GB RAM or socketed RAM, no outdated CPUs or entry-level panels) usually means manually refreshing multiple marketplaces several times a day and sifting through irrelevant listings.  
+Hunting for a used or refurbished laptop with specific specs (14", 32GB RAM or socketed RAM, modern CPU, no low-gamut panels) usually means manually refreshing multiple marketplaces several times a day and sifting through irrelevant or outdated listings.  
 I built this tool to automate the entire search at **zero cost** using GitHub Actions—no VPS, cron server, or external database required.
 
 ## Key Engineering Choices
 
 - **No heavy headless browsers**:
-  - **Subito.it** is queried directly through its public JSON search API (`hades.subito.it/v1/search/items`, *Computers → Notebooks & Tablets* category).
+  - **Subito.it** is queried directly through its public JSON search API (`hades.subito.it/v1/search/items`, *Computers / IT* category).
   - **Vinted.it** uses `curl_cffi` with Chrome TLS impersonation (`impersonate="chrome"`), bootstrapping session cookies from the homepage before querying the catalog API.
+  - **BackMarket.it** uses `curl_cffi` to parse server-rendered refurbished product cards directly, extracting model specs and keyboard layouts from both card titles and canonical URL slugs.
 - **Rate-limit resilience & fault isolation**:
   - Randomized pauses between queries to avoid burst traffic.
   - Because Vinted's catalog search omits full descriptions, detail pages are fetched using a prioritized round-robin queue (titles mentioning the target RAM go first) with a per-run cap. Inspected-and-rejected Vinted IDs are also recorded so they are never fetched again on subsequent runs.
-  - Platform scrapers are isolated: an `HTTP 403` or `429` on one source never interrupts the other.
-- **False-positive-safe filtering**:
-  - Monitors 13 models (`Zenbook 14`, `Vivobook S 14`/`S14`, `IdeaPad Pro 5`, `Yoga Pro 7`, `Yoga Slim 7`, `Swift Go 14`, `OmniBook Ultra`, `Pavilion Plus 14`, `Prestige 14`, `EliteBook 845`, `ThinkPad P14s`, `ThinkPad T14 AMD`) within **€500 – €1,050**.
-  - RAM rule: requires `32GB` (`32GB`, `32 GB`, `32go`), with an exception for `16GB <= €700` on business models with upgradable RAM (`EliteBook 845`, `ThinkPad P14s`, `ThinkPad T14 AMD`).
-  - Case-insensitive exclusion of broken units, accessories, unwanted CPUs, and low-gamut panels using boundary-aware regexes (e.g., excludes `8GB` without rejecting `128GB` SSDs; excludes `cover` without matching `recovery`).
-  - Highlights non-Italian keyboard layouts (`AZERTY`, `French`, `Portuguese`, `US`) in Telegram alerts while avoiding false positives on words like `ASUS`, `USB`, or `usato`.
-- **Lightweight Git-backed state**:
-  - Processed listing IDs are stored in `seen.json` and automatically committed back to the repository by GitHub Actions to prevent duplicate alerts.
+  - Platform scrapers are fully isolated: an `HTTP 403` or `429` on one source never interrupts the others.
+- **Modern-hardware & false-positive-safe filtering**:
+  - Monitors 22 14" ultrabook and business models (`Zenbook 14`, `Zenbook S 14`, `Vivobook S 14`/`S14`, `IdeaPad Pro 5`, `Yoga Pro 7`, `Yoga Slim 7`, `Swift Go 14`, `OmniBook Ultra`, `Pavilion Plus 14`, `Prestige 14`, `MateBook 14`, `XPS 14`, `Latitude 7440`/`7450`, `EliteBook 845`/`840`, `ZBook Firefly 14`, `ThinkPad P14s`, `ThinkPad T14 AMD`, `ThinkPad T14s`, `ThinkPad X1 Carbon`) within **€500 – €1,050**.
+  - RAM rule: requires `32GB`, with an exception for `16GB <= €700` on business models with socketed/upgradable RAM (`EliteBook 845`, `EliteBook 840`, `ZBook Firefly 14`, `ThinkPad P14s`, `ThinkPad T14 AMD`).
+  - Rejects legacy hardware via regex and keyword rules: Intel <= 12th gen, AMD Ryzen 2000–5000 series, entry-level U-series CPUs (`125U`/`155U`/`225U`/`255U`/`265U`), older ThinkPad Gen 1–2 and EliteBook/ZBook G5–G8 chassis, broken units, accessories, and `8GB` configs (without rejecting `128GB` SSDs or `recovery`).
+  - Highlights non-Italian keyboard layouts (`AZERTY`, `French`, `Portuguese`, `QWERTZ`, `German`, `Spanish`, `US`, `UK`) in Telegram alerts while avoiding false positives on words like `ASUS`, `USB`, or `usato`.
+- **Two-layer deduplication without a database**:
+  - Stores both platform listing IDs and normalized `platform + title + price` fingerprints in `seen.json` (committed automatically by GitHub Actions), preventing duplicate alerts when sellers delete and repost the same listing at the same price while still alerting on price drops.
 
 ## Project Structure
 
